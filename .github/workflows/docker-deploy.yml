@@ -1,0 +1,161 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, 'feature/**']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Run tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: lms_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+
+      - name: Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Load cached venv
+        id: cached-poetry-dependencies
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('**/poetry.lock') }}
+
+      - name: Install dependencies
+        if: steps.cached-poetry-dependencies.outputs.cache-hit != 'true'
+        run: poetry install --no-interaction --no-root
+
+      - name: Run tests with coverage
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/lms_test
+          REDIS_URL: redis://localhost:6379/0
+          SECRET_KEY: test-secret-key-for-ci-only
+          DEBUG: 'True'
+          CELERY_TASK_ALWAYS_EAGER: 'True'
+        run: poetry run pytest --cov=lms --cov=users --cov=config --cov-report=term-missing
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+
+      - name: Install flake8
+        run: pip install flake8
+
+      - name: Lint — critical errors (stop pipeline)
+        run: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --exclude=.venv,venv,migrations,__pycache__,.git
+
+      - name: Lint — style (warnings only)
+        run: flake8 . --count --exit-zero --max-complexity=10 --max-line-length=120 --statistics --exclude=.venv,venv,migrations,__pycache__,.git
+
+  build-docker:
+    name: Build Docker image
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/tolned/lms-project:latest
+
+  deploy:
+    name: Deploy to server
+    needs: build-docker
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to server via SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USERNAME: ${{ secrets.SERVER_USERNAME }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          if [ -z "$SERVER_HOST" ]; then
+            echo "SERVER_HOST secret is not configured. Deployment skipped."
+            exit 0
+          fi
+
+          echo "Deploying to $SERVER_HOST ..."
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/deploy_key \
+            "$SERVER_USERNAME@$SERVER_HOST" \
+            "echo '$GH_TOKEN' | docker login ghcr.io -u '$GH_ACTOR' --password-stdin && \
+             docker pull ghcr.io/tolned/lms-project:latest && \
+             cd /home/deploy/projects/lms-project && \
+             git pull origin ${{ github.ref_name }} && \
+             docker rmi -f lms-project-web:latest lms-project-celery:latest lms-project-celery-beat:latest 2>/dev/null || true && \
+             docker tag ghcr.io/tolned/lms-project:latest lms-project-web:latest && \
+             docker tag ghcr.io/tolned/lms-project:latest lms-project-celery:latest && \
+             docker tag ghcr.io/tolned/lms-project:latest lms-project-celery-beat:latest && \
+             docker compose down --remove-orphans && \
+             docker compose up -d --wait && \
+             docker compose exec -T web python manage.py migrate --noinput && \
+             docker logout ghcr.io"
+
+          echo "Deployment complete."
